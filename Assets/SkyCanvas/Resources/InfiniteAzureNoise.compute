@@ -1,0 +1,69 @@
+// Tileable density building blocks. Bake once on the GPU rather than evaluating
+// 3D neighbourhoods for every camera ray and every light sample.
+#pragma kernel Bake
+
+RWTexture3D<unorm float4> _CloudNoise;
+int _Size;
+
+uint MixBits(uint x)
+{
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    return x ^ (x >> 16);
+}
+
+float Random(int3 cell, int period, uint seed)
+{
+    uint3 p = (uint3)(cell & (period - 1));
+    return (MixBits(p.x + 257u * p.y + 65537u * p.z + seed) >> 8) * (1.0 / 16777216.0);
+}
+
+float SmoothNoise(float3 uvw, int period)
+{
+    float3 pos = uvw * period;
+    int3 i = (int3)floor(pos);
+    float3 f = frac(pos);
+    f = f * f * (3.0 - 2.0 * f);
+    float2 rows;
+    [unroll] for (int z = 0; z < 2; z++)
+    {
+        float a = lerp(Random(i + int3(0,0,z), period, 951u),
+                       Random(i + int3(1,0,z), period, 951u), f.x);
+        float b = lerp(Random(i + int3(0,1,z), period, 951u),
+                       Random(i + int3(1,1,z), period, 951u), f.x);
+        rows[z] = lerp(a, b, f.y);
+    }
+    return lerp(rows.x, rows.y, f.z);
+}
+
+float Cellular(float3 uvw, int period)
+{
+    float3 pos = uvw * period;
+    int3 i = (int3)floor(pos);
+    float3 f = frac(pos);
+    float nearest = 1.0;
+    [loop] for (int z = -1; z <= 1; z++)
+    [loop] for (int y = -1; y <= 1; y++)
+    [loop] for (int x = -1; x <= 1; x++)
+    {
+        int3 offset = int3(x,y,z);
+        int3 id = i + offset;
+        float3 seed = float3(Random(id,period,11u), Random(id,period,29u), Random(id,period,89u));
+        float3 d = offset + seed - f;
+        nearest = min(nearest, dot(d,d));
+    }
+    return 1.0 - sqrt(nearest);
+}
+
+[numthreads(4,4,4)]
+void Bake(uint3 id : SV_DispatchThreadID)
+{
+    float3 uvw = (id + 0.5) / _Size;
+    float low = SmoothNoise(uvw,4);
+    float body = 0.55 * low + 0.27 * SmoothNoise(uvw,8) +
+                 0.13 * SmoothNoise(uvw,16) + 0.05 * SmoothNoise(uvw,32);
+    float cells = 0.58 * Cellular(uvw,8) + 0.28 * Cellular(uvw,16) + 0.14 * Cellular(uvw,32);
+    _CloudNoise[id] = float4(body, cells, low, SmoothNoise(uvw,64));
+}
