@@ -1,5 +1,6 @@
 using UnityEngine;
 using UnityEngine.InputSystem;
+using UnityEngine.Rendering;
 
 namespace InfiniteAzure.Sky
 {
@@ -13,6 +14,8 @@ namespace InfiniteAzure.Sky
         [SerializeField, Range(0.015f, 0.095f)] private float sunRadius = 0.043f;
 
         private static readonly int SunId = Shader.PropertyToID("_Sun");
+        private static readonly int NoiseId = Shader.PropertyToID("_CloudNoise");
+        private RenderTexture noiseVolume;
         private Skybox skybox;
         private Material sky;
         private Material previousSky;
@@ -32,13 +35,54 @@ namespace InfiniteAzure.Sky
                 return;
             }
 
+            if (!BakeNoise())
+                Debug.LogWarning("3D cloud texture unavailable; rendering the clear sky only.", this);
+
             skybox = GetComponent<Skybox>();
             previousSky = skybox.material;
             sky = new Material(skyShader) { hideFlags = HideFlags.HideAndDontSave };
+            if (noiseVolume != null)
+                sky.SetTexture(NoiseId, noiseVolume);
             skybox.material = sky;
             ResetSun();
             showHint = true;
             hideHintAt = Time.unscaledTime + 10f;
+        }
+
+        private bool BakeNoise()
+        {
+            if (!SystemInfo.supportsComputeShaders || !SystemInfo.supports3DTextures ||
+                !SystemInfo.SupportsRandomWriteOnRenderTextureFormat(RenderTextureFormat.ARGB32))
+                return false;
+
+            var bake = Resources.Load<ComputeShader>("InfiniteAzureNoise");
+            if (bake == null || !bake.HasKernel("Bake"))
+                return false;
+
+            const int size = 128;
+            noiseVolume = new RenderTexture(size, size, 0, RenderTextureFormat.ARGB32,
+                RenderTextureReadWrite.Linear)
+            {
+                name = "Cloud noise",
+                hideFlags = HideFlags.HideAndDontSave,
+                dimension = TextureDimension.Tex3D,
+                volumeDepth = size,
+                wrapMode = TextureWrapMode.Repeat,
+                filterMode = FilterMode.Bilinear,
+                enableRandomWrite = true
+            };
+            if (!noiseVolume.Create())
+            {
+                Destroy(noiseVolume);
+                noiseVolume = null;
+                return false;
+            }
+
+            int kernel = bake.FindKernel("Bake");
+            bake.SetTexture(kernel, NoiseId, noiseVolume);
+            bake.SetInt("_Size", size);
+            bake.Dispatch(kernel, size / 4, size / 4, size / 4);
+            return true;
         }
 
         private void OnDisable()
@@ -47,6 +91,11 @@ namespace InfiniteAzure.Sky
                 skybox.material = previousSky;
             if (sky != null)
                 Destroy(sky);
+            if (noiseVolume != null)
+            {
+                noiseVolume.Release();
+                Destroy(noiseVolume);
+            }
             dragging = false;
         }
 
@@ -97,7 +146,7 @@ namespace InfiniteAzure.Sky
 
         private void ApplySun()
         {
-            sky.SetVector(SunId, new Vector4(sun.x, sun.y, sunRadius, 0f));
+            sky.SetVector(SunId, new Vector4(sun.x, sun.y, sunRadius, noiseVolume != null ? 1f : 0f));
         }
 
         private void OnGUI()
