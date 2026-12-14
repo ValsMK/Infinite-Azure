@@ -46,7 +46,7 @@ Shader "Infinite Azure/Daylight"
             static const float3 Ozone = float3(0.00065, 0.00188, 0.000085);
             static const float Base = 1.35;
             static const float Thickness = 1.65;
-            static const float Extinction = 14.0;
+            static const float Extinction = 18.0;
 
             float3 Direction(float2 uv, float aspect)
             {
@@ -106,39 +106,60 @@ Shader "Infinite Azure/Daylight"
                 return SAMPLE_TEXTURE3D_LOD(_CloudNoise, sampler_CloudNoise, uvw, 0);
             }
 
-            // Weather varies across kilometres, but stays fixed as the sun moves.
-            // The broad field, rounded cells and fine erosion have different scales.
+            // The broad field has two regions of stronger convection. They lift and
+            // thicken the existing weather, not screen-space silhouettes. All samples
+            // (including the light march) share these world-space coordinates.
+            float Uplift(float2 p)
+            {
+                float2 front = (p - float2(-1.07, 3.92)) * float2(0.94, 1.12);
+                float2 middle = (p - float2(2.04, 6.35)) * float2(0.76, 1.12);
+                return exp(-dot(front, front)) + 0.73 * exp(-dot(middle, middle));
+            }
+
             float Density(float3 p, bool fine)
             {
                 float h = (p.y - Base) / Thickness;
                 if (h <= 0.0 || h >= 1.0) return 0.0;
-                float2 wind = float2(0.24, -0.02) * h;
-                p.xz -= wind;
+
+                // Shear the plumes with height and deform the cellular lobes before
+                // cutting wisps away. Keep the flatter condensation base coherent.
+                float4 flow = Noise(p.yzx * 0.39 + 0.08);
+                p.xz -= float2(0.24, -0.02) * h;
+                p += (flow.rgb - float3(0.50, 0.46, 0.50)) * float3(0.34, 0.24, 0.28);
+                float lift = Uplift(p.xz);
                 float cover = Noise(float3(p.xz * 0.048, 0.28) + float3(0.21, 0.37, 0)).r;
                 float4 n = Noise(p * float3(0.154, 0.188, 0.154) + float3(0.15, 0.74, 0.27));
-                float shape = n.r * 0.66 + n.g * 0.34 + (cover - 0.5) * 0.63;
-                float baseCut = 0.46 * saturate(1.0 - 10.0 * h);
-                float body = shape - 0.545 - baseCut - 0.29 * h * h;
-                if (fine && body > -0.08)
+                float shape = n.r * 0.61 + n.g * 0.39 + (cover - 0.5) * 0.62;
+                float baseCut = 0.48 * saturate(1.0 - 9.0 * h);
+                float body = shape - 0.552 - baseCut - 0.30 * h * h
+                           + lift * (0.068 + 0.094 * smoothstep(0.25, 0.57, h))
+                           - 0.18 * smoothstep(0.53, 0.90, h);
+                if (fine && body > -0.11)
                 {
-                    float4 detail = Noise(p.zxy * 0.78);
-                    body += 0.14 * (detail.g - 0.49) + 0.09 * (detail.r - 0.5);
-                    body += 0.04 * (Noise(p.yzx * 2.56).g - 0.47);
+                    float4 detail = Noise(p.zxy * 0.79);
+                    float breakup = 0.168 * (detail.g - 0.49) + 0.085 * (detail.r - 0.50);
+                    breakup += 0.052 * (Noise(p.yzx * 2.43 + detail.r * 0.09).g - 0.47);
+                    body += breakup * (0.80 + 0.42 * h);
                 }
-                return saturate(body * 6.0) * smoothstep(0.0, 0.05, h)
+                return saturate(body * 8.6) * smoothstep(0.0, 0.05, h)
                      * (1.0 - smoothstep(0.78, 1.0, h));
             }
 
-            float ShadowDepth(float3 p, float3 sun)
+            // Resolve nearby folds, then the coarser shadow cast by neighbouring
+            // masses. The directional density difference is a local measure of
+            // exposure, not a hard surface normal or a painted-on rim.
+            float ShadowDepth(float3 p, float3 sun, float density, out float facing)
             {
-                // Geometric spacing resolves the nearest folds of the cloud first.
-                float depth = 0.0, distance = 0.0, stepLength = 0.052;
+                float nearDensity = Density(p + sun * 0.025, true);
+                facing = saturate(0.5 + (density - nearDensity) * 2.8);
+                float depth = 0.05 * nearDensity;
+                float distance = 0.05, stepLength = 0.061;
                 [unroll] for (int j = 0; j < 6; j++)
                 {
                     float3 q = p + sun * (distance + 0.5 * stepLength);
-                    depth += Density(q, j < 2) * stepLength;
+                    depth += Density(q, j == 0) * min(stepLength, 0.48);
                     distance += stepLength;
-                    stepLength *= 1.72;
+                    stepLength *= 1.78;
                 }
                 return Extinction * depth;
             }
@@ -149,46 +170,58 @@ Shader "Infinite Azure/Daylight"
                 float start = Base / max(0.001, ray.y);
                 if (start >= farLimit) return background;
                 float end = min((Base + Thickness) / ray.y, farLimit);
-                const int count = 76;
-                float ds = (end - start) / count;
-                float t = start + (0.5 + 0.065 * jitter) * ds;
+
+                // Use shells centred on the camera rather than slicing the volume
+                // into horizontal planes. A roughly constant projected step gives
+                // nearby curls more detail and avoids scanlines across distant banks.
+                // Use the same samples during drag and on release to avoid edge pops.
+                const float logStep = 0.0085;
+                float ratio = exp2(logStep);
+                float t = exp2((floor(log2(start) / logStep) + 0.5 + 0.14 * jitter) * logStep);
                 float3 frontLight = Sunlight(Base, sun.y);
                 float3 topLight = Sunlight(Base + Thickness, sun.y);
                 float daylight = smoothstep(0.0, 0.36, sun.y);
-                float3 ambient = lerp(float3(0.045, 0.060, 0.107), float3(0.26, 0.34, 0.51), daylight);
-                float phase = 0.76 * Phase(mu, 0.62) + 0.24 * Phase(mu, -0.18);
-                float phase2 = Phase(mu, 0.31);
+                float3 skyFill = lerp(float3(0.048, 0.065, 0.120), float3(0.29, 0.39, 0.57), daylight);
+                float phase = 0.76 * Phase(mu, 0.64) + 0.24 * Phase(mu, -0.18);
+                float phase2 = Phase(mu, 0.30);
                 float transmission = 1.0;
                 float3 light = 0.0;
-                float weightedDistance = 0.0;
-                [loop] for (int i = 0; i < count; i++)
+                [loop] for (int i = 0; i < 144 && t < end; i++)
                 {
-                    float sampleDistance = t + i * ds;
-                    float3 p = ray * sampleDistance;
+                    float ds = t * (ratio - 1.0);
+                    float3 p = ray * t;
+                    float distance = t;
+                    t += ds;
                     float density = Density(p, true);
                     if (density < 0.001) continue;
+
                     float h = saturate((p.y - Base) / Thickness);
                     float alpha = 1.0 - exp(-Extinction * density * ds);
-                    float shadow = ShadowDepth(p, sun);
+                    float facing;
+                    float shadow = ShadowDepth(p, sun, density, facing);
                     float3 beam = lerp(frontLight, topLight, h);
-                    // Successive scattering orders broaden the forward lobe and
-                    // let diffused light reach inside the optically thick volumes.
-                    float lighting = phase * exp(-shadow)
-                                   + 0.48 * phase2 * exp(-0.41 * shadow)
-                                   + 0.26 * exp(-0.16 * shadow);
-                    float powder = 1.0 - 0.48 * exp(-4.0 * density);
-                    float3 source = ambient * (0.54 + h) + beam * (0.64 * lighting * powder);
-                    float weight = transmission * alpha;
-                    light += weight * source;
-                    weightedDistance += weight * sampleDistance;
+
+                    // Skylight enters the top of each mound, but is occluded in
+                    // folds and below overhangs. Leave some ground bounce in shade.
+                    float overhead = Density(p + float3(0, 0.085, 0), true)
+                                   + 0.65 * Density(p + float3(0, 0.28, 0), false);
+                    float openness = exp(-2.2 * overhead);
+                    float3 fill = skyFill * (0.31 + 0.35 * h + 0.70 * openness);
+                    float direct = phase * exp(-shadow) * (0.58 + 0.84 * facing);
+                    float secondary = 0.44 * phase2 * exp(-0.38 * shadow)
+                                    + 0.24 * exp(-0.14 * shadow);
+                    float powder = 1.0 - 0.42 * exp(-5.0 * density);
+                    float3 source = fill + beam * (0.72 * (direct + secondary) * powder);
+
+                    // Restore airlight at each scattering point. A thin foreground
+                    // wisp may overlap a much bluer and less contrasty distant cloud.
+                    float3 contrast = exp(-float3(0.042, 0.063, 0.091) * distance);
+                    contrast *= 1.0 - smoothstep(24.0, farLimit, distance);
+                    light += (transmission * alpha) * lerp(sky, source, contrast);
                     transmission *= 1.0 - alpha;
-                    if (transmission < 0.004) break;
+                    if (transmission < 0.002) break;
                 }
-                // Restore airlight between the camera and the visible cloud face.
-                float distance = weightedDistance / max(0.001, 1.0 - transmission);
-                float3 contrast = exp(-float3(0.036, 0.049, 0.085) * distance);
-                contrast *= 1.0 - smoothstep(24.0, farLimit, distance);
-                return background * transmission + lerp(sky * (1.0 - transmission), light, contrast);
+                return background * transmission + light;
             }
 
             // A separate thin high layer, stretched into turbulent ice-crystal streaks.
