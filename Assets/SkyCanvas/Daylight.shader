@@ -3,6 +3,7 @@ Shader "Infinite Azure/Daylight"
     Properties
     {
         _Sun ("Sun (UV, interaction radius)", Vector) = (0.69, 0.68, 0.043, 0)
+        [HideInInspector] _WindTime ("Preview time in seconds", Float) = -1
         [HideInInspector] _CloudNoise ("Cloud noise", 3D) = "black" {}
     }
     SubShader
@@ -19,6 +20,7 @@ Shader "Infinite Azure/Daylight"
 
             CBUFFER_START(UnityPerMaterial)
                 float4 _Sun;
+                float _WindTime;
             CBUFFER_END
 
             TEXTURE3D(_CloudNoise);
@@ -50,7 +52,10 @@ Shader "Infinite Azure/Daylight"
 
             float3 Direction(float2 uv, float aspect)
             {
-                return normalize(float3((uv.x - 0.5) * aspect, uv.y, 0.97));
+                // The study reframes on entry, not as the sun moves. Keep its
+                // initial sightline on the same wisp even in a narrow Game view.
+                float shift = _WindTime >= 0.0 ? (16.0 / 9.0 - aspect) * 0.375 : 0.0;
+                return normalize(float3((uv.x - 0.5) * aspect + shift, uv.y, 0.97));
             }
 
             float Phase(float mu, float g)
@@ -120,6 +125,13 @@ Shader "Infinite Azure/Daylight"
             {
                 float h = (p.y - Base) / Thickness;
                 if (h <= 0.0 || h >= 1.0) return 0.0;
+
+                // Trace back through a sheared wind (km/s). The whole volume,
+                // including light rays, samples the same material coordinates.
+                // No sun position, screen coordinates or animated reseeding.
+                float seconds = max(_WindTime, 0.0);
+                float2 wind = lerp(float2(0.019, -0.004), float2(0.027, -0.009), h);
+                p.xz -= wind * seconds;
 
                 // Shear the plumes with height and deform the cellular lobes before
                 // cutting wisps away. Keep the flatter condensation base coherent.
@@ -228,6 +240,8 @@ Shader "Infinite Azure/Daylight"
             float3 Cirrus(float3 sky, float3 ray, float3 sun, float mu)
             {
                 float2 p = 7.0 * ray.xz / max(ray.y, 0.08);
+                // A different wind at 7 km, without translating the entire sky.
+                p -= float2(0.008, 0.001) * max(_WindTime, 0.0);
                 float2 shear = float2(p.x, p.y + 0.15 * p.x);
                 float4 warp = Noise(float3(shear * 0.031, 0.64));
                 float3 uv = float3(shear * float2(0.047, 0.146), 0.31);

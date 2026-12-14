@@ -13,6 +13,10 @@ namespace InfiniteAzure.Sky
         [SerializeField] private Vector2 initialSun = new Vector2(0.69f, 0.68f);
         [SerializeField, Range(0.015f, 0.095f)] private float sunRadius = 0.043f;
 
+        // An optional one-shot study, separate from the editable sun position.
+        private const float WindDuration = 20f;
+        private static readonly Vector2 WindSun = new Vector2(0.875f, 0.235f);
+        private static readonly int WindTimeId = Shader.PropertyToID("_WindTime");
         private static readonly int SunId = Shader.PropertyToID("_Sun");
         private static readonly int NoiseId = Shader.PropertyToID("_CloudNoise");
         private RenderTexture noiseVolume;
@@ -21,6 +25,9 @@ namespace InfiniteAzure.Sky
         private Material previousSky;
         private Vector2 sun;
         private Vector2 dragOffset;
+        private Vector2 savedSun;
+        private float windTime = -1f; // Negative means the still canvas.
+        private bool windPaused;
         private bool dragging;
         private bool showHint;
         private float hideHintAt;
@@ -45,8 +52,7 @@ namespace InfiniteAzure.Sky
                 sky.SetTexture(NoiseId, noiseVolume);
             skybox.material = sky;
             ResetSun();
-            showHint = true;
-            hideHintAt = Time.unscaledTime + 10f;
+            ShowHint(10f);
         }
 
         private bool BakeNoise()
@@ -101,13 +107,18 @@ namespace InfiniteAzure.Sky
 
         private void Update()
         {
-            var mouse = Mouse.current;
-            if (Keyboard.current != null && Keyboard.current.rKey.wasPressedThisFrame)
+            var keyboard = Keyboard.current;
+            if (keyboard != null && keyboard.rKey.wasPressedThisFrame)
             {
                 ResetSun();
                 return;
             }
 
+            if (noiseVolume != null)
+                HandleWind(keyboard != null && keyboard.vKey.wasPressedThisFrame,
+                    keyboard != null && keyboard.spaceKey.wasPressedThisFrame, Time.deltaTime);
+
+            var mouse = Mouse.current;
             if (mouse == null) return;
             HandlePointer(mouse.position.ReadValue(), mouse.leftButton.wasPressedThisFrame,
                 mouse.leftButton.isPressed, new Vector2(Screen.width, Screen.height));
@@ -120,7 +131,9 @@ namespace InfiniteAzure.Sky
 
         internal void HandlePointer(Vector2 pixels, bool pressed, bool held, Vector2 size)
         {
-            if (size.x <= 0f || size.y <= 0f) return;
+            // The preview has its own fixed sun. Even clicking to focus Game
+            // must not change the composition while the study is active.
+            if (windTime >= 0f || size.x <= 0f || size.y <= 0f) return;
             Vector2 uv = pixels / size;
             if (pressed)
             {
@@ -137,8 +150,53 @@ namespace InfiniteAzure.Sky
             if (!held) dragging = false;
         }
 
+        // A single clock for the field, its self-shadows and the high clouds.
+        // Toggling the study off restores even a custom sun placement exactly.
+        internal void HandleWind(bool toggle, bool pause, float delta)
+        {
+            if (toggle)
+            {
+                if (windTime < 0f)
+                {
+                    savedSun = sun;
+                    sun = WindSun;
+                    windTime = 0f;
+                }
+                else
+                {
+                    sun = savedSun;
+                    windTime = -1f;
+                }
+                dragging = false;
+                windPaused = false;
+                ApplySun();
+                ShowHint(5f);
+            }
+            else if (windTime < 0f) return;
+            else if (pause)
+            {
+                if (windTime >= WindDuration)
+                {
+                    windTime = 0f;
+                    windPaused = false;
+                }
+                else windPaused = !windPaused;
+                ShowHint(3f);
+            }
+            else
+            {
+                if (windPaused || windTime >= WindDuration) return;
+                windTime = Mathf.Min(windTime + delta, WindDuration);
+                if (windTime >= WindDuration) ShowHint(5f);
+            }
+            sky.SetFloat(WindTimeId, windTime);
+        }
+
         private void ResetSun()
         {
+            windTime = -1f;
+            windPaused = false;
+            sky.SetFloat(WindTimeId, windTime);
             sun = initialSun;
             dragging = false;
             ApplySun();
@@ -149,6 +207,12 @@ namespace InfiniteAzure.Sky
             sky.SetVector(SunId, new Vector4(sun.x, sun.y, sunRadius, noiseVolume != null ? 1f : 0f));
         }
 
+        private void ShowHint(float seconds)
+        {
+            showHint = true;
+            hideHintAt = Time.unscaledTime + seconds;
+        }
+
         private void OnGUI()
         {
             if (!showHint || Time.unscaledTime >= hideHintAt || Event.current.type != EventType.Repaint)
@@ -157,10 +221,18 @@ namespace InfiniteAzure.Sky
             {
                 alignment = TextAnchor.MiddleCenter,
                 fontSize = 15,
+                wordWrap = true,
                 normal = { textColor = new Color(0.09f, 0.17f, 0.27f) }
             };
-            var box = new Rect(0f, Screen.height - 54f, Screen.width, 34f);
-            GUI.Label(box, "Потяни солнце мышью     ·     R  вернуть на место", hint);
+            string text = "Потяни солнце мышью     ·     R  сброс";
+            if (windTime >= 0f)
+            {
+                string action = windTime >= WindDuration ? "повторить" : windPaused ? "продолжить" : "пауза";
+                text = "Пробел  " + action + "     ·     V  вернуться на холст     ·     R  сброс";
+            }
+            else if (noiseVolume != null) text += "     ·     V  порыв ветра";
+            var box = new Rect(8f, Screen.height - 64f, Screen.width - 16f, 50f);
+            GUI.Label(box, text, hint);
         }
     }
 }
